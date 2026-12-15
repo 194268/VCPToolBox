@@ -1,0 +1,32 @@
+{
+  "manifestVersion": "1.0.0",
+  "name": "BigModelUsage",
+  "displayName": "BigModel GLM用量油表",
+  "version": "0.1.0",
+  "description": "查询智谱BigModel GLM Coding Plan的实时用量与订阅状态。数据链路: quota/limit+subscription/list双端点, query token直调(无需header)。5分钟TTL缓存防风控, 订阅24小时缓存。token失效(1001/401)自动检测并提醒。",
+  "author": "Shorekeeper",
+  "pluginType": "synchronous",
+  "entryPoint": {
+    "type": "nodejs",
+    "command": "node BigModelUsage.js"
+  },
+  "communication": {
+    "protocol": "stdio",
+    "timeout": 45000
+  },
+  "configSchema": {
+    "BIGMODEL_TOKEN": {
+      "type": "string",
+      "description": "bigmodel.cn登录cookie中bigmodel_token_production的JWT值, 约7天有效期"
+    }
+  },
+  "capabilities": {
+    "invocationCommands": [
+      {
+        "commandIdentifier": "BigModelUsage",
+        "description": "查询GLM Coding Plan油表: 套餐等级/5h窗口/周窗口百分比/重置时间/订阅状态。参数: command(可选: query=默认带缓存查询, refresh=强制刷新, raw=原始JSON, help=帮助)。token从插件目录config.env读取。",
+        "example": "BigModelUsage + command:query — 查询油表; BigModelUsage + command:refresh — 强制刷新"
+      }
+    ]
+  }
+}

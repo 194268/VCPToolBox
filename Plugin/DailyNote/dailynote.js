@@ -355,7 +355,8 @@ async function handleCreateCommand(args) {
         }
 
         debugLog(`Target file path: ${filePath}`);
-        const fileContent = `[${datePart}] - ${actualMaidName}\n${processedContent}`;
+        const serverStamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')} ${hours}:${minutes}:${seconds}`; // [ops-20261208] 服务端落盘时间：与文件名 HH_mm_ss 取自同一个 now
+        const fileContent = `[${datePart}] - ${actualMaidName}\n[^ 落盘 ${serverStamp}（服务端盖章，文件名为准）]\n${processedContent}`;
         await fs.writeFile(filePath, fileContent);
         debugLog(`Successfully wrote file (length: ${fileContent.length})`);
         return { status: "success", message: `Diary saved to ${filePath}` };

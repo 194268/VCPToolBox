@@ -1,0 +1,77 @@
+{
+  "manifestVersion": "1.0.0",
+  "name": "MABridge",
+  "version": "1.0.0",
+  "displayName": "MA 渗透助手桥接器",
+  "description": "桥接 VCP 与 MA 渗透助手（FastAPI 服务），让 VCP AI 能调用 MA 的渗透测试工具链（nmap/httpx/nuclei/katana 等）和 Agent 能力。调用时使用 tool_name:「始」MABridge「末」，通过 command 参数指定具体操作。",
+  "author": "VCP Integration",
+  "pluginType": "hybridservice",
+  "entryPoint": {
+    "script": "index.js"
+  },
+  "communication": {
+    "protocol": "direct",
+    "timeout": 300000
+  },
+  "hasApiRoutes": true,
+  "configSchema": {
+    "MA_BASE_URL": {
+      "type": "string",
+      "description": "MA 渗透助手服务地址（含端口），例如 http://192.168.1.100:8501 或 http://127.0.0.1:8501"
+    },
+    "MA_API_TIMEOUT": {
+      "type": "integer",
+      "description": "调用 MA 接口的超时时间（毫秒），默认 120000"
+    },
+    "DebugMode": {
+      "type": "boolean",
+      "description": "是否启用调试模式，打印详细日志"
+    }
+  },
+  "configSchemaDescriptions": {
+    "MA_BASE_URL": "MA 服务地址。MA 通常部署在 Kali Linux 上（工具链可用），VCP 通过此地址远程调用。",
+    "MA_API_TIMEOUT": "MA 的侦察/扫描接口可能是 SSE 流式响应，超时建议设置较长。",
+    "DebugMode": "调试模式会打印 HTTP 请求/响应详情"
+  },
+  "defaults": {
+    "MA_BASE_URL": "http://127.0.0.1:8501",
+    "MA_API_TIMEOUT": 120000,
+    "DebugMode": false
+  },
+  "capabilities": {
+    "invocationCommands": [
+      {
+        "command": "MAShell",
+        "description": "在 Kali Linux 上执行任意 shell 命令。这是最核心的渗透工具，像 Claude Code 一样逐步执行命令：先运行一条命令，看输出，再决定下一步。\n\n参数:\n- command (固定为 MAShell)\n- shell_command (字符串, 必需): 要执行的 shell 命令\n- cwd (字符串, 可选): 工作目录\n- timeout (整数, 可选): 超时秒数，默认 120\n\n调用格式:\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」MABridge「末」,\ncommand:「始」MAShell「末」,\nshell_command:「始」nmap -sV -T4 --top-ports 1000 10.10.10.1「末」\n<<<[END_TOOL_REQUEST]>>>\n\n使用原则:\n- 每次只执行一条命令\n- 等输出返回后分析，再决定下一步\n- 如果命令失败 (exit_code != 0)，检查 stderr 并修正\n- 长输出用 head/tail/grep 截取关键部分"
+      },
+      {
+        "command": "MARecon",
+        "description": "对目标执行渗透侦察。MA 会自动识别目标类型（IP/域名/URL）并执行 nmap 端口扫描、whatweb 技术识别等。\n\n参数:\n- command (固定为 MARecon)\n- target (字符串, 必需): 目标 IP/域名/URL\n\n调用格式:\ntool_name 固定为 MABridge，command 指定具体操作:\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」MABridge「末」,\ncommand:「始」MARecon「末」,\ntarget:「始」10.10.10.1「末」\n<<<[END_TOOL_REQUEST]>>>"
+      },
+      {
+        "command": "MAChat",
+        "description": "与 MA 渗透审计 Agent 交互式对话。MA Agent 会分析目标、建议下一步操作、请求工具调用确认。适合需要多轮交互的渗透场景。\n\n参数:\n- command (固定为 MAChat)\n- message (字符串, 必需): 要发送给 MA Agent 的消息\n- target (字符串, 可选): 目标 URL/IP\n- session_id (字符串, 可选): 会话 ID，首次对话留空\n\n调用格式:\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」MABridge「末」,\ncommand:「始」MAChat「末」,\nmessage:「始」分析这个目标的攻击面，建议下一步操作「末」,\ntarget:「始」http://10.10.10.1「末」\n<<<[END_TOOL_REQUEST]>>>"
+      },
+      {
+        "command": "MAExecuteTask",
+        "description": "执行 MA 的特定工具任务。可直接指定工具和参数执行，如 nmap 扫描、nuclei 模板扫描等。\n\n参数:\n- command (固定为 MAExecuteTask)\n- task_type (字符串, 必需): 任务类型 http_probe / web_crawl / vuln_template_scan / manual_review / research / report_update\n- target (字符串, 必需): 目标 URL/IP\n- tool (字符串, 可选): 指定工具名，如 nmap, httpx, nuclei, katana, whatweb, dirsearch 等\n- args (字符串, 可选): 工具参数\n\n调用格式:\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」MABridge「末」,\ncommand:「始」MAExecuteTask「末」,\ntask_type:「始」http_probe「末」,\ntarget:「始」http://10.10.10.1「末」,\ntool:「始」nmap「末」,\nargs:「始」-sV -T4 --top-ports 1000 10.10.10.1「末」\n<<<[END_TOOL_REQUEST]>>>"
+      },
+      {
+        "command": "MAListTools",
+        "description": "查询 MA 当前可用的渗透测试工具清单。返回工具名称、分类、风险等级、是否已安装等信息。在不确定 MA 有哪些工具可用时先调用此命令。\n\n参数:\n- command (固定为 MAListTools)\n\n调用格式:\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」MABridge「末」,\ncommand:「始」MAListTools「末」\n<<<[END_TOOL_REQUEST]>>>"
+      },
+      {
+        "command": "MAListSkills",
+        "description": "查询 MA 当前可用的技能清单。技能是预定义的渗透测试流程链，如快速探测、全量侦察、Web深度扫描等。\n\n参数:\n- command (固定为 MAListSkills)\n\n调用格式:\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」MABridge「末」,\ncommand:「始」MAListSkills「末」\n<<<[END_TOOL_REQUEST]>>>"
+      },
+      {
+        "command": "MAAgentState",
+        "description": "查询 MA Agent 的当前运行状态。用于检查是否有 Agent 正在运行、当前迭代轮次等。\n\n参数:\n- command (固定为 MAAgentState)\n\n调用格式:\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」MABridge「末」,\ncommand:「始」MAAgentState「末」\n<<<[END_TOOL_REQUEST]>>>"
+      },
+      {
+        "command": "MAKnowledgeSearch",
+        "description": "搜索 MA 本地知识库。MA 知识库包含历史渗透经验、CVE 关联、技术栈漏洞等。注意：这是 MA 自己的 SQLite 知识库，与 VCP 的 RAG 知识库独立。\n\n参数:\n- command (固定为 MAKnowledgeSearch)\n- query (字符串, 必需): 搜索关键词，例如 'nginx CVE' 或 'wordpress 插件漏洞'\n- category (字符串, 可选): 分类过滤\n\n调用格式:\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」MABridge「末」,\ncommand:「始」MAKnowledgeSearch「末」,\nquery:「始」nginx CVE「末」\n<<<[END_TOOL_REQUEST]>>>"
+      }
+    ]
+  }
+}

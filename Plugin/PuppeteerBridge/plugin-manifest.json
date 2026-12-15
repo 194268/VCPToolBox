@@ -1,0 +1,60 @@
+{
+    "name": "PuppeteerBridge",
+    "displayName": "Puppeteer 浏览器驾驶舱",
+    "version": "1.0.1",
+    "description": "hybridservice插件：基于puppeteer-extra+stealth的独立持久浏览器实例。专属profile(D:/VCP/BrowserProfile)持久化登录态，stealth反检测。八命令: tabs/navigate/snapshot/click/type/scroll/wait/screenshot。click/type需先snapshot取ref，元素失效报ELEMENT_STALE需重新snapshot——宁可失败，绝不乱点。",
+    "pluginType": "hybridservice",
+    "entryPoint": {
+        "script": "index.js"
+    },
+    "communication": {
+        "protocol": "direct",
+        "timeout": 60000
+    },
+    "capabilities": {
+        "invocationCommands": [
+            {
+                "command": "tabs",
+                "description": "列出浏览器所有标签页。无额外参数。调用示例: tool_name=PuppeteerBridge, command=tabs",
+                "example": "PuppeteerBridge + command:tabs"
+            },
+            {
+                "command": "navigate",
+                "description": "导航到URL。等待networkidle2(45秒超时不报错,返回当前状态)。会清空元素注册表。参数: url=完整http(s)地址",
+                "example": "PuppeteerBridge + command:navigate + url:https://www.baidu.com"
+            },
+            {
+                "command": "snapshot",
+                "description": "抓取当前页全部可交互元素(a/button/input/select/textarea/role元素),返回ref+tag+text地图,上限120个。click/type前必须先snapshot。",
+                "example": "PuppeteerBridge + command:snapshot"
+            },
+            {
+                "command": "click",
+                "description": "点击ref指向的元素。点击前重新查询DOM并检查可见性,元素已离开DOM/不可见时返回ELEMENT_STALE(需重新snapshot),绝不乱点。参数: ref=引用(e1,e2...)",
+                "example": "PuppeteerBridge + command:click + ref:e3"
+            },
+            {
+                "command": "type",
+                "description": "向ref指向的输入框键入文本(拟人delay 60ms)。参数: ref=输入框引用, text=内容, submit=true则回车提交",
+                "example": "PuppeteerBridge + command:type + ref:e1 + text:安全工程师 + submit:true"
+            },
+            {
+                "command": "scroll",
+                "description": "滚动页面触发懒加载。参数: direction=up/down(默认down), amount=像素(默认600)",
+                "example": "PuppeteerBridge + command:scroll + direction:down + amount:800"
+            },
+            {
+                "command": "wait",
+                "description": "等待。带selector参数等元素出现(默认10秒超时),只带timeout参数则纯睡等待。参数: selector=CSS选择器(可选), timeout=毫秒",
+                "example": "PuppeteerBridge + command:wait + selector:.job-card + timeout:15000"
+            },
+            {
+                "command": "screenshot",
+                "description": "截图存D:/VCP/BrowserShots/目录,返回localPath。参数: fullPage=true全页截图(可选)",
+                "example": "PuppeteerBridge + command:screenshot + fullPage:true"
+            }
+        ]
+    },
+    "configSchema": {},
+    "defaults": {}
+}

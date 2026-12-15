@@ -220,3 +220,35 @@ rust-vexus-lite/target/
 VCPDistributedServer
 # XiaohongshuFetch config
 Plugin/XiaohongshuFetch/config.env
+
+# ===== syc local additions (monorepo import 2026-12-15) =====
+# runtime / generated / personal
+*.tmp
+image/bilibili/
+image/doubaogen/
+image/urlfetch/
+image/守岸人表情包/
+.file_cache/
+dream_logs/
+Plugin/*/tmp/
+Plugin/PowerShellExecutor/config.env.bak*
+Plugin/VCPForumOnlinePatrol/config(1).env
+Plugin/BigModelUsage/cache.json
+Plugin/AgentDream/plugin-manifest.json.block
+*.bak-*
+*.bak_*
+*.orig
+ToolConfigs/dynamic_tool_catalog.json.*# runtime / personal data produced by the running server
+VCPAsyncResults/
+file/document/AgentTask/
+file/video/
+sarprompt.json
+server
+Plugin/ScheduleManager/schedules.json
+Plugin/VCPTaskAssistant/task-center-data.json
+Plugin/AgentAssistant/agent_scores.json
+Plugin/AgentAssistant/config.json
+Plugin/AgentDream/dream_schedule_state.json
+*.lnk
+*.block
+*.hevc

@@ -10,8 +10,8 @@ const defaultServerUrl = 'ws://localhost:8088';
 const defaultVcpKey = 'your_secret_key';
 
 function connect() {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-        console.log('WebSocket is already connected.');
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        console.log('WebSocket is already connected or connecting.');
         return;
     }
 
@@ -154,6 +154,13 @@ function connect() {
                 clearInterval(heartbeatIntervalId);
                 heartbeatIntervalId = null;
             }
+            // v1.0.1 断线自愈：SW 存活期内短延迟重试；SW 休眠则由 alarms 看门狗兜底
+            chrome.storage.local.get(['autoConnect'], (r) => {
+                if (r.autoConnect === true) {
+                    console.log('[VCP Background] 🔁 autoConnect=true，5秒后自动重连');
+                    setTimeout(() => { connect(); }, 5000);
+                }
+            });
         };
 
         ws.onerror = (error) => {
@@ -171,9 +178,12 @@ function connect() {
 }
 
 function disconnect() {
-    if (ws) {
-        ws.close();
-    }
+    // v1.0.1 先落下 autoConnect=false 再断线，确保 onclose 的重连检查不会误判
+    chrome.storage.local.set({ autoConnect: false }, () => {
+        if (ws) {
+            ws.close();
+        }
+    });
 }
 
 function updateIcon() {
@@ -223,8 +233,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         return true;
     } else if (request.type === 'TOGGLE_CONNECTION') {
         if (isConnected) {
+            chrome.storage.local.set({ autoConnect: false }); // v1.0.1 手动断开=尊重意愿，不再自连
             disconnect();
         } else {
+            chrome.storage.local.set({ autoConnect: true }); // v1.0.1 开启一次=从此自动连接
             connect();
         }
         // 不再立即返回状态，而是等待广播
@@ -494,3 +506,25 @@ chrome.storage.local.get(['isMonitoringEnabled'], (result) => {
 
 // 初始化图标状态
 updateIcon();
+
+// ===== v1.0.1 自动连接与自愈（Auto-Connect & Self-Healing） =====
+// SW 每次启动/唤醒都会重新执行本文件：若用户曾开启连接，自动恢复
+chrome.storage.local.get(['autoConnect'], (result) => {
+    if (result.autoConnect === true) {
+        console.log('[VCP Background] 🔁 启动自愈：autoConnect=true，自动建立连接');
+        connect();
+    }
+});
+
+// 看门狗闹钟：周期检查连接健康，断线自动重连（同时承担定期唤醒 SW 的职责）
+chrome.alarms.create('vcp-ws-watchdog', { periodInMinutes: 0.5 });
+chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name === 'vcp-ws-watchdog') {
+        chrome.storage.local.get(['autoConnect'], (result) => {
+            if (result.autoConnect === true && !(ws && ws.readyState === WebSocket.OPEN)) {
+                console.log('[VCP Background] 🐕 watchdog：连接不在位，自动重连');
+                connect();
+            }
+        });
+    }
+});

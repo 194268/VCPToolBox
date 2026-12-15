@@ -9,16 +9,75 @@ let webSocketServer;
 let DEBUG_MODE = false;
 
 const TIMED_CONTACTS_DIR = path.join(__dirname, '..', 'VCPTimedContacts');
-const scheduledJobs = new Map(); // 重命名以反映其存储的是 Job 对象
+const scheduledJobs = new Map();
+
+// === 新增：将 AI 回复写入当前话题的 history.json ===
+async function appendToActiveHistory(replyText, senderName) {
+    try {
+        const userDataBase = path.join(__dirname, '..', '..', 'VCPChat', 'AppData', 'UserData');
+        if (!fsSync.existsSync(userDataBase)) return;
+        
+        const userDirs = fsSync.readdirSync(userDataBase).filter(d => d.startsWith('_Agent_'));
+        let latestHistoryPath = null;
+        let latestMtime = 0;
+        
+        for (const userDir of userDirs) {
+            const topicsDir = path.join(userDataBase, userDir, 'topics');
+            if (!fsSync.existsSync(topicsDir)) continue;
+            
+            const topicDirs = fsSync.readdirSync(topicsDir);
+            for (const topicDir of topicDirs) {
+                const historyPath = path.join(topicsDir, topicDir, 'history.json');
+                if (fsSync.existsSync(historyPath)) {
+                    const stat = fsSync.statSync(historyPath);
+                    if (stat.mtimeMs > latestMtime) {
+                        latestMtime = stat.mtimeMs;
+                        latestHistoryPath = historyPath;
+                    }
+                }
+            }
+        }
+        
+        if (latestHistoryPath) {
+            const content = fsSync.readFileSync(latestHistoryPath, 'utf-8');
+            let history = JSON.parse(content);
+            if (!Array.isArray(history)) history = [];
+            
+            const now = new Date();
+            const timestamp = `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}-${String(now.getDate()).padStart(2,'0')}T${String(now.getHours()).padStart(2,'0')}:${String(now.getMinutes()).padStart(2,'0')}:${String(now.getSeconds()).padStart(2,'0')}`;
+            
+            // 添加用户消息（系统触发）
+            history.push({
+                role: 'user',
+                content: `[⏰ 定时提醒触发]`,
+                timestamp: timestamp,
+                timed_trigger: true
+            });
+            
+            // 添加 AI 回复
+            history.push({
+                role: 'assistant',
+                content: replyText,
+                timestamp: timestamp,
+                model: 'scheduled-task',
+                agentName: senderName || '露西亚'
+            });
+            
+            fsSync.writeFileSync(latestHistoryPath, JSON.stringify(history, null, 2), 'utf-8');
+            console.log(`[TaskScheduler] AI 回复已写入聊天历史: ${latestHistoryPath}`);
+        }
+    } catch (err) {
+        console.error(`[TaskScheduler] 写入聊天历史失败:`, err.message);
+    }
+}
 
 async function executeTimedContact(task, filePath) {
-    // 核心逻辑变更：现在执行一个通用的 tool_call
     try {
         const scheduledTime = new Date(task.scheduledLocalTime);
         const formattedTime = `${scheduledTime.getFullYear()}-${(scheduledTime.getMonth() + 1).toString().padStart(2, '0')}-${scheduledTime.getDate().toString().padStart(2, '0')} ${scheduledTime.getHours().toString().padStart(2, '0')}:${scheduledTime.getMinutes().toString().padStart(2, '0')}:${scheduledTime.getSeconds().toString().padStart(2, '0')}`;
         
         if (!task.tool_call || !task.tool_call.tool_name || !task.tool_call.arguments) {
-            console.error(`[TaskScheduler] 任务文件 ${path.basename(filePath)} 格式无效，缺少 'tool_call' 对象或其 'tool_name', 'arguments' 属性。`);
+            console.error(`[TaskScheduler] 任务文件 ${path.basename(filePath)} 格式无效。`);
             webSocketServer.broadcast({
                 type: 'vcp_log',
                 data: {
@@ -33,7 +92,6 @@ async function executeTimedContact(task, filePath) {
 
         const { tool_name, arguments: toolArgs } = task.tool_call;
 
-        // 为了向后兼容和提供上下文，如果目标是AgentAssistant，则将预定时间注入其prompt
         if (tool_name === 'AgentAssistant' && toolArgs.prompt) {
             toolArgs.prompt = `[预定通讯: ${formattedTime}] ${toolArgs.prompt}`;
         }
@@ -57,6 +115,36 @@ async function executeTimedContact(task, filePath) {
                 source: 'task_scheduler_executor'
             }
         }, 'VCPLog');
+
+        // 提取AI回复内容
+        let replyText = '';
+        if (result && result.result && result.result.content && result.result.content[0] && result.result.content[0].text) {
+            replyText = result.result.content[0].text;
+        } else {
+            replyText = resultSummary.substring(0, 2000);
+        }
+
+        // 通过 plugin_callback_notification 推送到前端通知区域
+        webSocketServer.broadcast({
+            type: 'plugin_callback_notification',
+            data: {
+                requestId: task.taskId,
+                pluginName: `${tool_name} (Timed)`,
+                status: 'Succeed',
+                message: `### ⏰ 定时任务触发通知\n\n${replyText}`
+            }
+        });
+
+        // === 新增：将 AI 回复写入聊天历史 ===
+        const senderName = toolArgs.agent_name || '露西亚';
+        await appendToActiveHistory(replyText, senderName);
+        
+        // 通知前端刷新聊天历史
+        webSocketServer.broadcast({
+            type: 'reload_history',
+            data: { reason: 'timed_task' }
+        });
+        // === 新增结束 ===
 
     } catch (error) {
         console.error(`[TaskScheduler] 执行任务 ${task.taskId} 时发生错误:`, error);
@@ -85,25 +173,25 @@ async function scheduleTaskFromFile(filePath) {
         const content = await fs.readFile(filePath, 'utf-8');
         const task = JSON.parse(content);
         if (!task.scheduledLocalTime || !task.taskId) {
-            console.error(`[TaskScheduler] 任务文件 ${path.basename(filePath)} 格式错误，缺少 scheduledLocalTime 或 taskId。正在跳过...`);
+            console.error(`[TaskScheduler] 任务文件 ${path.basename(filePath)} 格式错误。`);
             return;
         }
 
         if (scheduledJobs.has(task.taskId)) {
-            if (DEBUG_MODE) console.log(`[TaskScheduler] 任务 ${task.taskId} 已被调度，跳过重复调度。`);
+            if (DEBUG_MODE) console.log(`[TaskScheduler] 任务 ${task.taskId} 已被调度。`);
             return;
         }
 
         const scheduledTime = new Date(task.scheduledLocalTime);
 
         if (scheduledTime.getTime() <= Date.now()) {
-            console.warn(`[TaskScheduler] 任务 ${task.taskId} (${path.basename(filePath)}) 已过期，立即执行...`);
+            console.warn(`[TaskScheduler] 任务 ${task.taskId} 已过期，立即执行...`);
             executeTimedContact(task, filePath);
         } else {
             const job = schedule.scheduleJob(scheduledTime, () => {
                 console.log(`[TaskScheduler] 正在执行定时任务: ${task.taskId}`);
                 executeTimedContact(task, filePath);
-                scheduledJobs.delete(task.taskId); // 任务执行后从 Map 中移除
+                scheduledJobs.delete(task.taskId);
             });
             
             scheduledJobs.set(task.taskId, job);
@@ -126,23 +214,21 @@ function startTimedContactWatcher() {
 
                 fs.access(filePath, fsSync.constants.F_OK)
                   .then(() => {
-                      if (DEBUG_MODE) console.log(`[TaskScheduler] 监视器发现文件新增/变更: ${filename}。尝试调度...`);
+                      if (DEBUG_MODE) console.log(`[TaskScheduler] 监视器发现文件变更: ${filename}`);
                       scheduleTaskFromFile(filePath);
                   })
                   .catch(() => {
                       if (scheduledJobs.has(taskId)) {
                           console.log(`[TaskScheduler] 监视器发现文件删除: ${filename}。取消已调度的任务。`);
                           const job = scheduledJobs.get(taskId);
-                          if (job) {
-                              job.cancel();
-                          }
+                          if (job) job.cancel();
                           scheduledJobs.delete(taskId);
                       }
                   });
             }
         });
     } catch (error) {
-        console.error(`[TaskScheduler] 启动目录监视失败 ${TIMED_CONTACTS_DIR}:`, error);
+        console.error(`[TaskScheduler] 启动目录监视失败:`, error);
     }
 }
 

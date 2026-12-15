@@ -1,343 +1,270 @@
-const { spawn } = require('child_process');
+#!/usr/bin/env node
+'use strict';
+
+/**
+ * PowerShellExecutor.js — v3.0.1 · thin stdio wrapper over psExecutorCore.js (Windows PowerShell 5.1)
+ *
+ * EN
+ *   One process per tool call. Read ONE JSON object from stdin, delegate everything to the shared
+ *   oneshot core (fresh `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <tmp\script\<uuid>.ps1>` per request,
+ *   UTF-8 byte-identical transport, AST syntax/security pre-check BEFORE anything executes, timeout
+ *   with process-tree kill, output spill + head/tail retention, detached background tasks) and
+ *   write exactly ONE JSON object to stdout:
+ *       { status:'success', result:{ content:[{type:'text',text}], meta:{…} } }
+ *           → every command-level outcome (success / error / timeout / syntax / rejected / background):
+ *             errors are data, the AI sees status, exit code and output in the text.
+ *       { status:'error', error:'<reason>', result:{ content:[{type:'text',text}] } }
+ *           → only when the request itself is unusable (unreadable JSON, no command/action, bad args).
+ *   Exit code is 0 in both cases so the host (Plugin.js) never discards the explanation.
+ *
+ *   stdin: work starts as soon as ONE complete JSON object has arrived (on Windows pipes EOF only reaches this
+ *   process after the host's next event-loop turn, so it must not be a precondition); 15 s idle fallback for
+ *   hosts that write but never end(); 60 s "no request at all" guard so a crashed host does not leave this
+ *   process waiting for the host's 600 s kill.
+ *
+ * CN
+ *   每次工具调用一个进程：从 stdin 读取一个 JSON 对象，全部交给共享的一次性执行内核
+ *   （每次请求新起 powershell.exe，UTF-8 字节级一致传输，执行前先做 AST 语法/安全检查，超时整树击杀，
+ *   输出溢写盘并保留首尾，后台任务 detached），stdout 只输出一个 JSON 对象：
+ *       所有命令级结果（成功 / 非零退出 / 超时 / 语法错误 / 被拒绝 / 后台任务）都用 status:'success'，错误即数据；
+ *       只有请求本身不可用（JSON 不可读、缺 command/action、参数非法）才用 status:'error'。
+ *   两种情况退出码均为 0，宿主不会丢弃说明文字。
+ *   stdin：收到一个完整 JSON 对象就立刻开工（Windows 管道上的 EOF 要等宿主事件循环的下一轮才送达，不能拿它当开工前提）；
+ *         对端写了却不 end() → 空闲 15 秒按已收到的内容处理；一直一个字节都不写 → 60 秒后如实报错退出。
+ *
+ *   stdin 字段（兼容旧版）：command | commands[] | command1..N、executionType('blocking'|'background')、
+ *   tool_password（别名 password；旧版 requireAdmin 为字符串时视作密码）
+ *   新增：background(bool)、taskId、action('status'|'read'|'kill')、readBytes、maxOutputBytes、
+ *         timeout(秒,≤600) / timeoutMs(毫秒)、cwd
+ *   安全：stdin 永远不能设置 preAuthorized 或 security 覆盖（只有测试/分布式版的人类确认路径可以）。
+ */
+
+const fs = require('fs');
 const path = require('path');
-const crypto = require('crypto');
-const http = require('http'); // 用于向主服务器发送回调
-const fs = require('fs').promises; // 添加 fs 模块
-require('dotenv').config({ path: path.join(__dirname, 'config.env') });
+const core = require('./psExecutorCore');
 
-// 用于向主服务器发送回调的函数
-function sendCallback(requestId, status, result) {
-    const callbackBaseUrl = process.env.CALLBACK_BASE_URL || 'http://localhost:6005/plugin-callback'; // 默认为localhost
-    const pluginNameForCallback = process.env.PLUGIN_NAME_FOR_CALLBACK || 'PowerShellExecutor';
+const PLUGIN_VERSION = '3.0.1';
+const HOST_KILL_MARGIN_MS = 30000; // 宿主 Plugin.js 到 communication.timeout 会 SIGKILL 本进程并丢弃输出，内核超时必须更短
+const STDIN_IDLE_MS = 15000;       // 对端写了却不 end()：空闲这么久就按已收到的内容处理
+const STDIN_EMPTY_MS = 60000;      // 对端一直一个字节都不写（宿主崩溃 / 卡死）：主动报错退出，不等宿主 600 秒后强杀
 
-    if (!callbackBaseUrl) {
-        console.error('错误: CALLBACK_BASE_URL 环境变量未设置。无法发送异步回调。');
-        return;
-    }
+const USAGE = [
+  `PowerShellExecutor v${PLUGIN_VERSION}（一次性执行，无持久会话）`,
+  '未收到可执行的请求。用法：stdin 传入一个 JSON 对象，stdout 返回 {status,result} JSON。',
+  '  {"command":"Get-ChildItem $env:USERPROFILE | Select-Object -First 5"}',
+  '  {"command1":"$x=1","command2":"$x+1"}   或 {"commands":["…","…"]}      ← 多命令在同一进程顺序执行，变量可延续',
+  '  {"command":"Start-Sleep 600","background":true}                      ← 立即返回 taskId（旧版写法 executionType:"background" 等价）',
+  '  {"action":"status|read|kill","taskId":"bg-xxxx","readBytes":8192}    ← 管理后台任务',
+  '可选字段：cwd、timeout(秒,≤600,默认 570) / timeoutMs(毫秒)、maxOutputBytes(默认 262144)、',
+  '          tool_password(敏感命令授权码；命中 FORBIDDEN_COMMANDS 的命令永远拒绝、不会执行)',
+].join('\n');
 
-    const callbackUrl = `${callbackBaseUrl}/${pluginNameForCallback}/${requestId}`;
+// ---------------------------------------------------------------------------
+// 小工具
+// ---------------------------------------------------------------------------
 
-    const payload = JSON.stringify({
-        requestId: requestId,
-        status: status,
-        result: result
-    });
-
-    const protocol = callbackBaseUrl.startsWith('https') ? require('https') : require('http');
-
-    const options = {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-            'Content-Length': Buffer.byteLength(payload)
-        }
-    };
-
-    const req = protocol.request(callbackUrl, options, (res) => {
-        console.log(`回调响应状态 ${requestId}: ${res.statusCode}`);
-    });
-
-    req.on('error', (e) => {
-        console.error(`回调请求错误 ${requestId}: ${e.message}`);
-    });
-
-    req.write(payload);
-    req.end();
+function toBool(v) {
+  if (v === true || v === 1) return true;
+  if (v === false || v === 0 || v == null) return false;
+  return /^(true|1|yes|on)$/i.test(String(v).trim());
 }
 
+/** command → commands[] → command1..N（遇缺口停止，与旧版一致）；空串忽略 */
+function collectCommands(args) {
+  const list = [];
+  const push = (v) => {
+    if (v === undefined || v === null) return;
+    const s = typeof v === 'string' ? v : String(v);
+    if (s.trim() !== '') list.push(s);
+  };
+  if (Array.isArray(args.commands)) args.commands.forEach(push);
+  else push(args.commands);
+  push(args.command);
+  for (let i = 1; i < 1000; i++) {
+    if (args[`command${i}`] === undefined) break;
+    push(args[`command${i}`]);
+  }
+  return list;
+}
 
-async function executePowerShellCommand(command, executionType = 'blocking', timeout = 60000) {
-    return new Promise((resolve, reject) => {
-        let stdoutBuffer = Buffer.from('');
-        let stderrBuffer = Buffer.from('');
+function hostTimeoutMs() {
+  try {
+    const m = JSON.parse(fs.readFileSync(path.join(__dirname, 'plugin-manifest.json'), 'utf8'));
+    const t = Number(m && m.communication && m.communication.timeout);
+    if (Number.isFinite(t) && t > 0) return t;
+  } catch (_) { /* fall through */ }
+  return 600000;
+}
 
-        // 预置编码命令以确保UTF-8输出
-        const fullCommand = `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ${command}`;
+function metaOf(r) {
+  return {
+    status: r.status, exitCode: r.exitCode, durationMs: r.durationMs, truncated: !!r.truncated,
+    spillPath: r.spillPath || null, stdoutBytes: r.stdoutBytes, stderrBytes: r.stderrBytes,
+    requestId: r.requestId || null, taskId: r.taskId || null, taskStatus: r.taskStatus || null,
+    running: r.running === undefined ? null : !!r.running, pid: r.pid || null,
+    // 后台任务补充字段（供程序化消费，不必解析正文）：powershell 子进程 pid；action=kill 的 killed；错误类别；
+    // errorType=errorRecords 时带 errorCount / errorCounts（确实报给了用户的 PowerShell 错误记录数、逐命令条数；消息本体在正文）；
+    // 被命令显式压掉、不计入 status 的错误另记 suppressedErrorCount / suppressedErrorCounts
+    childPid: r.childPid || null,
+    killed: typeof r.killed === 'boolean' ? r.killed : undefined,
+    errorType: r.errorType || undefined,
+    // 数量未知（ERR 标记行不完整）时内核给的是 null —— 原样带出，不和“没有错误记录”的字段缺省混为一谈
+    errorCount: Number.isInteger(r.errorCount) ? r.errorCount : (r.errorCount === null ? null : undefined),
+    errorCounts: Array.isArray(r.errorCounts) ? r.errorCounts : (r.errorCounts === null ? null : undefined),
+    // 逐命令退出码（同 errorCounts：只含实际执行过的命令；整批没跑 / 中止时内核给 null，原样带出）
+    exitCodes: Array.isArray(r.exitCodes) ? r.exitCodes : (r.exitCodes === null ? null : undefined),
+    suppressedErrorCount: Number.isInteger(r.suppressedErrorCount) && r.suppressedErrorCount > 0 ? r.suppressedErrorCount : undefined,
+    suppressedErrorCounts: Array.isArray(r.suppressedErrorCounts) && r.suppressedErrorCount > 0 ? r.suppressedErrorCounts : undefined
+  };
+}
 
-        let child;
-        if (executionType === 'background') {
-            // 对于异步执行，打开一个可见的PowerShell窗口
-            // 使用'start'命令打开一个可见的PowerShell窗口的正确方法
-            // 在 Windows 中，cmd /c start 处理带引号的命令非常棘手。
-            // start 命令的第一个带引号的参数会被视为窗口标题。
-            // 我们需要确保 powershell.exe 的路径和命令被正确包裹。
-            const args = ['/c', 'start', '""', 'powershell.exe', '-Command', fullCommand];
+function emit(obj) {
+  const fallback = setTimeout(() => process.exit(0), 2000);
+  process.stdout.write(JSON.stringify(obj) + '\n', () => { clearTimeout(fallback); process.exit(0); });
+}
 
-            // 我们调用cmd.exe来使用它的'start'命令
-            child = spawn('cmd.exe', args, {
-                detached: true, // 分离子进程
-                // 不再需要'stdio: inherit'，因为'start'会处理新窗口。
-                // 默认的stdio ('pipe') 即可，或者我们可以明确地忽略它。
-                stdio: 'ignore'
-            });
+function fail(text, error) {
+  emit({ status: 'error', error: error || text.split('\n')[0], result: { content: [{ type: 'text', text }] } });
+}
 
-            child.unref(); // 允许父进程独立退出
-        } else {
-            // 对于同步执行，隐藏控制台窗口
-            child = spawn('powershell.exe', ['-Command', fullCommand], {
-                windowsHide: true,
-                timeout: timeout,
-                encoding: 'utf8'
-            });
+// ---------------------------------------------------------------------------
+// 主流程
+// ---------------------------------------------------------------------------
 
-            const timeoutId = setTimeout(() => {
-                child.kill(); // 如果超时，则终止进程
-                reject(new Error(`命令在 ${timeout / 1000} 秒后超时。`));
-            }, timeout);
+async function run(raw) {
+  let args = {};
+  if (raw && raw.trim()) {
+    try { args = JSON.parse(raw); } catch (e) { return fail(`${USAGE}\n\n--- error ---\nstdin 不是合法 JSON: ${e.message}`, `stdin 不是合法 JSON: ${e.message}`); }
+    if (args === null || typeof args !== 'object' || Array.isArray(args)) return fail(`${USAGE}\n\n--- error ---\nstdin JSON 必须是一个对象`, 'stdin JSON 必须是一个对象');
+  }
+  const commands = collectCommands(args);
+  const action = (args.action === undefined || args.action === null || args.action === '') ? undefined : String(args.action).trim().toLowerCase();
+  if (commands.length === 0 && !action) return fail(USAGE, '缺少必需参数: 必须提供 "command" / "command1".. 或 action(status|read|kill)+taskId');
 
-            child.stdout.on('data', (data) => {
-                stdoutBuffer = Buffer.concat([stdoutBuffer, data]);
-            });
+  // 旧版 executionType → 新版 background
+  let background = toBool(args.background);
+  if (args.executionType !== undefined && args.executionType !== null && args.executionType !== '') {
+    const et = String(args.executionType).trim().toLowerCase();
+    if (et !== 'blocking' && et !== 'background') return fail(`${USAGE}\n\n--- error ---\n无效的参数: executionType。必须是 "blocking" 或 "background"。`, '无效的参数: executionType。必须是 "blocking" 或 "background"。');
+    background = background || et === 'background';
+  }
 
-            child.stderr.on('data', (data) => {
-                stderrBuffer = Buffer.concat([stderrBuffer, data]);
-            });
+  // 密码：tool_password | password | 旧版 requireAdmin（仅字符串；布尔 true 不再被当作密码）
+  let password = args.tool_password !== undefined ? args.tool_password : (args.password !== undefined ? args.password : undefined);
+  if (password === undefined && typeof args.requireAdmin === 'string' && args.requireAdmin.trim()) password = args.requireAdmin;
 
-            child.on('close', (code) => {
-                clearTimeout(timeoutId);
+  // 超时：timeout(秒) / timeoutMs(毫秒)；必须短于宿主的 communication.timeout
+  let timeoutMs;
+  if (args.timeoutMs !== undefined && args.timeoutMs !== null && args.timeoutMs !== '') timeoutMs = Number(args.timeoutMs);
+  else if (args.timeout !== undefined && args.timeout !== null && args.timeout !== '') timeoutMs = Number(args.timeout) * 1000;
+  if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs <= 0)) return fail(`${USAGE}\n\n--- error ---\n无效的参数: timeout/timeoutMs 必须是正数（秒 / 毫秒）。`, '无效的参数: timeout/timeoutMs 必须是正数（秒 / 毫秒）。');
+  const notes = [];
+  const capMs = Math.min(core.DEFAULT_TIMEOUT_MS, hostTimeoutMs() - HOST_KILL_MARGIN_MS);
+  if (timeoutMs !== undefined && timeoutMs > capMs) { timeoutMs = capMs; notes.push(`timeout 已限制为 ${Math.round(capMs / 1000)} 秒（宿主会在 ${Math.round(hostTimeoutMs() / 1000)} 秒后强制结束本进程）`); }
 
-                const stdout = stdoutBuffer.toString('utf8');
-                const stderr = stderrBuffer.toString('utf8');
+  const cfg = core.loadConfig(__dirname, process.env);
+  core.purgeSensitiveEnv(process.env, { keys: cfg.sensitiveKeys, scope: 'plugin' }); // 验证码已驻留 cfg 内存，环境变量即删
 
-                if (code !== 0) {
-                    let errorMessage = `PowerShell 命令执行失败，退出码为 ${code}。`;
-                    if (stderr) {
-                        errorMessage += ` 错误输出: ${stderr}`;
-                    }
-                    if (stdout) {
-                        errorMessage += ` 标准输出: ${stdout}`;
-                    }
-                    reject(new Error(errorMessage));
-                    return;
-                }
-                resolve(stdout);
-            });
+  const opts = { cwd: args.cwd, timeoutMs, background, taskId: args.taskId, action, readBytes: args.readBytes, maxOutputBytes: args.maxOutputBytes, password, config: cfg, pluginDir: __dirname };
+  if (commands.length === 1) opts.command = commands[0];
+  else if (commands.length > 1) opts.commands = commands;
 
-            child.on('error', (err) => {
-                clearTimeout(timeoutId);
-                reject(new Error(`启动PowerShell命令失败: ${err.message}`));
-            });
-        }
-    });
+  let r;
+  try { r = await core.runCommand(opts); } catch (e) {
+    if (e && e.isArgError) return fail(`${USAGE}\n\n--- error ---\n${e.message}`, e.message);
+    throw e;
+  }
+  if (notes.length) r.notes.push(...notes);
+
+  const title = (r.status === 'background') ? 'PowerShell 后台任务' : 'PowerShell 执行结果';
+  const lines = core.formatResult(r, `${title} (v${PLUGIN_VERSION})`).split('\n');
+  if (commands.length) lines.splice(2, 0, '--- commands ---', ...commands.map((c, i) => `[${i + 1}] ${c.length > 300 ? `${c.slice(0, 300)}…` : c}`));
+  return emit({ status: 'success', result: { content: [{ type: 'text', text: lines.join('\n') }], meta: metaOf(r) } });
+}
+
+/**
+ * buf 是否已经是一个完整的 JSON 对象 / 数组。
+ * 对象和数组不存在「本身也是合法 JSON 的真前缀」（截断处要么括号没闭合，要么在没结束的字符串里），
+ * 所以一旦能解析，就说明整份请求已到齐，可以不必等 EOF 直接开工。
+ */
+function isCompleteJson(buf) {
+  const s = buf.trim();
+  const c = s.charCodeAt(0);
+  if (c !== 0x7b && c !== 0x5b) return false; // '{' '['
+  try { JSON.parse(s); return true; } catch (_) { return false; }
+}
+
+/**
+ * 读 stdin 直到请求到齐。三种结束方式，谁先到算谁：
+ *   1) 收到一个完整 JSON 对象 → 立刻开工。EOF 在 Windows 管道上要等宿主事件循环转到下一轮才真正送达
+ *      （宿主忙的时候会晚几秒甚至更久），没必要为一个已经到齐的请求去等它；
+ *   2) end / error / 写了却迟迟不 end（空闲 STDIN_IDLE_MS）→ 按已收到的内容处理（不完整的 JSON 会在 run() 里如实报错）；
+ *   3) 一个字节都没有（宿主崩溃 / 卡死）→ STDIN_EMPTY_MS 后如实报「没收到请求」并退出。
+ */
+function readStdin() {
+  return new Promise((resolve) => {
+    if (process.stdin.isTTY) return resolve('');
+    let buf = '';
+    let settled = false;
+    let idle = null;
+    let empty = null;
+    const detach = () => {
+      // 对端可能还没 end()：停止读取并放开事件循环，本进程写完结果就能退出。
+      // 不 destroy —— 那会让宿主那头的正常 end() 收到 EPIPE 噪声。
+      process.stdin.removeListener('data', onData);
+      process.stdin.removeListener('end', done);
+      process.stdin.removeListener('error', done);
+      process.stdin.pause();
+      if (typeof process.stdin.unref === 'function') process.stdin.unref();
+    };
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      if (idle) clearTimeout(idle);
+      if (empty) clearTimeout(empty);
+      detach();
+      resolve(buf);
+    };
+    const onData = (d) => {
+      if (settled) return;
+      buf += d;
+      if (empty) { clearTimeout(empty); empty = null; }
+      if (idle) clearTimeout(idle);
+      idle = setTimeout(done, STDIN_IDLE_MS);
+      if (isCompleteJson(buf)) done();
+    };
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', onData);
+    process.stdin.on('end', done);
+    process.stdin.on('error', done);
+    empty = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      detach();
+      resolve({ raw: '', noRequest: true });
+    }, STDIN_EMPTY_MS);
+    process.stdin.resume();
+  });
 }
 
 async function main() {
-    let input = '';
-    process.stdin.on('data', (chunk) => {
-        input += chunk;
-    });
-
-    process.stdin.on('end', async () => {
-        try {
-            const args = JSON.parse(input);
-            // 支持 command, command1, command2... 串行执行
-            const commands = [];
-            if (args.command) {
-                commands.push(args.command);
-            }
-            let i = 1;
-            while (args[`command${i}`]) {
-                commands.push(args[`command${i}`]);
-                i++;
-            }
-
-            // --- 安全性检查 ---
-            const forbiddenCommands = (process.env.FORBIDDEN_COMMANDS || '').toLowerCase().split(',').map(cmd => cmd.trim()).filter(Boolean);
-            const authRequiredCommands = (process.env.AUTH_REQUIRED_COMMANDS || '').toLowerCase().split(',').map(cmd => cmd.trim()).filter(Boolean);
-            let isAuthRequiredByConfig = false;
-
-            for (const cmd of commands) {
-                const lowerCaseCmd = cmd.toLowerCase();
-
-                // 1. 检查是否包含被禁止的指令
-                if (forbiddenCommands.length > 0 && forbiddenCommands.some(forbidden => lowerCaseCmd.includes(forbidden))) {
-                    throw new Error(`执行被拒绝：指令 "${cmd.substring(0, 50)}..." 包含被禁止的关键字。`);
-                }
-
-                // 2. 检查是否需要管理员授权
-                if (!isAuthRequiredByConfig && authRequiredCommands.length > 0 && authRequiredCommands.some(authCmd => lowerCaseCmd.includes(authCmd))) {
-                    isAuthRequiredByConfig = true;
-                }
-            }
-            // --- 安全性检查结束 ---
-
-            let command;
-            const isMultiCommand = commands.length > 1;
-            if (isMultiCommand) {
-                const psCommandObjects = commands.map(cmd => {
-                    const escapedCmdForPs = cmd.replace(/'/g, "''");
-                    // 为最终输出的JSON字符串转义命令本身
-                    const escapedCmdForJson = cmd.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-                    return `$output = (Invoke-Expression -Command '${escapedCmdForPs}') *>&1 | Out-String; $results.Add([PSCustomObject]@{command='${escapedCmdForJson}'; output=$output.Trim()}) | Out-Null;`;
-                }).join('\n');
-                // 将所有命令包装在一个脚本中，该脚本收集每个命令的输出并最终输出为JSON
-                command = `$results = New-Object System.Collections.ArrayList; ${psCommandObjects} $results | ConvertTo-Json -Compress -Depth 5;`;
-            } else {
-                command = commands.join('; ');
-            }
-            let executionType = args.executionType;
-            const toolPassword = args.tool_password || args.requireAdmin; // 兼容旧版 requireAdmin 参数
-            let notice;
-
-            if (!executionType) {
-                executionType = 'blocking'; // 如果未提供，则默认为 blocking
-            } else if (executionType !== 'blocking' && executionType !== 'background') {
-                throw new Error('无效的参数: executionType。必须是 "blocking" 或 "background"。');
-            }
-
-            if (!command) {
-                throw new Error('缺少必需参数: 必须提供 "command" 或 "command1", "command2", ... 等参数。');
-            }
-
-            // 验证码验证逻辑
-            if (isAuthRequiredByConfig && !toolPassword) {
-                throw new Error('此操作涉及敏感指令，需要验证码授权，但未提供 tool_password。');
-            }
-
-            if (toolPassword) {
-                const realCode = process.env.DECRYPTED_AUTH_CODE;
-
-                if (!realCode) {
-                    throw new Error('无法获取验证码。请确保主服务器配置正确。');
-                }
-
-                if (String(toolPassword) !== realCode) {
-                    throw new Error('验证码错误。');
-                }
-                // 移除原有的强制切换 background 的逻辑
-            }
-
-            if (executionType === 'background') {
-                const requestId = crypto.randomUUID();
-                const tempFilePath = path.join(__dirname, `${requestId}.log`);
-                const finalCommand = `${command} *>&1 | Tee-Object -FilePath "${tempFilePath}"`;
-
-                // 启动一个可见的PowerShell窗口，但我们的脚本不等待它
-                executePowerShellCommand(finalCommand, 'background');
-
-                // 关键：等待轮询完成
-                const output = await new Promise((resolve, reject) => {
-                    let lastSize = -1;
-                    let idleCycles = 0;
-                    let totalWaitTime = 0;
-                    const maxIdleCycles = 3; // 6秒无增长则认为结束
-                    const pollingInterval = 2000; // 2秒
-                    const maxTotalWaitTime = 45000; // 最大等待45秒（增加稳定性）
-
-                    const intervalId = setInterval(async () => {
-                        totalWaitTime += pollingInterval;
-                        try {
-                            const stats = await fs.stat(tempFilePath).catch(() => null);
-
-                            if (stats) {
-                                if (stats.size > 0 && stats.size > lastSize) {
-                                    lastSize = stats.size;
-                                    idleCycles = 0;
-                                } else if (stats.size > 0) {
-                                    idleCycles++;
-                                }
-                                // 如果文件存在且 size > 0，开始进入空闲判定
-                            }
-
-                            // 判定结束的条件：1. 超过空闲周期 2. 超过最大总等待时间 3. 文件被意外删除
-                            if (idleCycles >= maxIdleCycles || totalWaitTime >= maxTotalWaitTime) {
-                                clearInterval(intervalId);
-                                
-                                // 赋予最后一两秒的写入宽限期
-                                await new Promise(r => setTimeout(r, 1000));
-
-                                const fileBuffer = await fs.readFile(tempFilePath).catch(() => null);
-                                let fileContent = (totalWaitTime >= maxTotalWaitTime && lastSize === -1) 
-                                    ? '后台任务启动超时或无输出产生。' 
-                                    : '未能读取到后台任务输出。';
-
-                                if (fileBuffer && fileBuffer.length > 0) {
-                                    fileContent = fileBuffer.toString('utf8');
-                                    if (fileContent.includes('\u0000')) {
-                                        fileContent = fileBuffer.toString('utf16le');
-                                    }
-                                }
-                                await fs.unlink(tempFilePath).catch(() => { });
-                                resolve(fileContent);
-                            }
-                        } catch (error) {
-                            clearInterval(intervalId);
-                            await fs.unlink(tempFilePath).catch(() => { });
-                            reject(new Error(`轮询后台任务输出时出错: ${error.message}`));
-                        }
-                    }, pollingInterval);
-                });
-
-                // 只有在轮询结束后，才进行最终的输出
-                let resultOutput = output;
-                if (isMultiCommand) {
-                    try {
-                        // 如果是多命令模式，输出应该是JSON字符串，我们将其解析为对象
-                        resultOutput = JSON.parse(output);
-
-                        // ===== 将多命令输出转化为 Markdown =====
-                        let markdownOutput = `**PowerShell 批量执行结果**\n\n`;
-                        if (Array.isArray(resultOutput)) {
-                            resultOutput.forEach((res, index) => {
-                                markdownOutput += `### 命令行 ${index + 1}\n\`\`\`powershell\n${res.command}\n\`\`\`\n`;
-                                markdownOutput += `**输出:**\n\`\`\`\n${res.output || '(无输出)'}\n\`\`\`\n\n`;
-                            });
-                        } else {
-                            markdownOutput += `\`\`\`json\n${JSON.stringify(resultOutput, null, 2)}\n\`\`\``;
-                        }
-                        resultOutput = markdownOutput;
-
-                    } catch (e) {
-                        console.error(`多命令JSON解析错误: ${e.message}。返回原始输出。`);
-                        resultOutput = `**PowerShell 原始输出**\n\`\`\`\n${output}\n\`\`\``;
-                    }
-                } else {
-                    // 单一命令直接包装
-                    resultOutput = `**PowerShell 执行结果**\n\`\`\`\n${output}\n\`\`\``;
-                }
-                const finalResult = { status: 'success', result: { content: [{ type: 'text', text: resultOutput }] } };
-                if (notice) {
-                    finalResult.result.notice = notice;
-                    finalResult.result.content = [{ type: 'text', text: `> [!WARNING]\n> ${notice}\n\n` + resultOutput }];
-                }
-                console.log(JSON.stringify(finalResult));
-
-            } else {
-                // blocking 模式保持不变
-                const output = await executePowerShellCommand(command, executionType);
-                let resultOutput = output;
-                if (isMultiCommand) {
-                    try {
-                        // 如果是多命令模式，输出应该是JSON字符串，我们将其解析为对象
-                        resultOutput = JSON.parse(output);
-
-                        // ===== 将多命令输出转化为 Markdown =====
-                        let markdownOutput = `**PowerShell 批量执行结果**\n\n`;
-                        if (Array.isArray(resultOutput)) {
-                            resultOutput.forEach((res, index) => {
-                                markdownOutput += `### 命令行 ${index + 1}\n\`\`\`powershell\n${res.command}\n\`\`\`\n`;
-                                markdownOutput += `**输出:**\n\`\`\`\n${res.output || '(无输出)'}\n\`\`\`\n\n`;
-                            });
-                        } else {
-                            markdownOutput += `\`\`\`json\n${JSON.stringify(resultOutput, null, 2)}\n\`\`\``;
-                        }
-                        resultOutput = markdownOutput;
-
-                    } catch (e) {
-                        console.error(`多命令JSON解析错误: ${e.message}。返回原始输出。`);
-                        resultOutput = `**PowerShell 原始输出**\n\`\`\`\n${output}\n\`\`\``;
-                    }
-                } else {
-                    // 单一命令直接包装
-                    resultOutput = `**PowerShell 执行结果**\n\`\`\`\n${output}\n\`\`\``;
-                }
-                console.log(JSON.stringify({ status: 'success', result: { content: [{ type: 'text', text: resultOutput }] } }));
-            }
-        } catch (error) {
-            console.error(JSON.stringify({ status: 'error', error: error.message }));
-            process.exit(1);
-        }
-    });
+  let finished = false;
+  const guard = (e) => {
+    if (finished) return;
+    finished = true;
+    const msg = e && e.stack ? e.stack : String(e);
+    fail(`=== PowerShell 执行结果 (v${PLUGIN_VERSION}) ===\n--- error ---\n内部错误: ${msg}`, `内部错误: ${e && e.message ? e.message : e}`);
+  };
+  process.on('unhandledRejection', guard);
+  process.on('uncaughtException', guard);
+  try {
+    const input = await readStdin();
+    if (typeof input === 'string') await run(input);
+    else fail(`${USAGE}\n\n--- error ---\nstdin 在 ${Math.round(STDIN_EMPTY_MS / 1000)} 秒内没有收到任何请求（宿主没有写入参数），本进程主动退出，不再占用进程。`, 'stdin 没有收到任何请求');
+    finished = true;
+  } catch (e) { guard(e); }
 }
 
-main();
+if (require.main === module) main();
+
+module.exports = { PLUGIN_VERSION, USAGE, collectCommands, run };

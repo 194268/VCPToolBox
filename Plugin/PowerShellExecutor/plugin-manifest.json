@@ -1,12 +1,12 @@
 {
   "manifestVersion": "1.0.0",
   "name": "ServerPowerShellExecutor",
-  "version": "1.0.0",
+  "version": "3.0.1",
   "displayName": "PowerShell命令执行器",
-  "description": "一个允许AI执行PowerShell命令并返回其输出的插件。支持阻塞式和后台式执行并捕获输出结果。",
+  "description": "一个允许AI执行PowerShell命令并返回其输出的插件（v3.0.1，一次性执行，无持久会话）。每次调用新起一个 Windows PowerShell 5.1 进程，命令先经 AST 语法与安全检查再以 UTF-8 字节级一致的方式执行。错误即数据：成功、非零退出、超时（默认 570 秒，超时整树结束）、语法错误、被拒绝、后台任务都以 status=success 返回并写入正文（status=… exit=… time=…ms），只有请求本身不可用才是插件错误。支持阻塞/后台执行、多命令链、工作目录、输出溢写与后台任务管理。",
   "author": "Your Name",
   "pluginType": "synchronous",
-  "requiresAdmin": true,
+  "requiresAdmin": false,
   "entryPoint": {
     "type": "nodejs",
     "command": "node PowerShellExecutor.js"
@@ -19,7 +19,7 @@
     "invocationCommands": [
       {
         "commandIdentifier": "PowerShellExecutor",
-        "description": "调用此工具执行指定的 PowerShell 命令并返回其输出。可以选择阻塞或后台执行。\n参数:\n- command (字符串, 必需): 要执行的 PowerShell 命令内容。\n- executionType (字符串, 必须): 执行类型。'blocking' 用于短期运行并立即返回结果；'background' 用于长期运行的服务类任务，将打开一个用户可见的PowerShell窗口。\n- tool_password (字符串, 可选): 验证码。如果指令被配置为敏感指令（如修改系统设置），则必须提供此参数以获得执行授权。\n调用格式:\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」PowerShellExecutor「末」,\ncommand:「始」Get-ChildItem「末」,\nexecutionType:「始」blocking「末」\n<<<[END_TOOL_REQUEST]>>>\n\n后台执行示例 (长期运行的服务类任务):\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」PowerShellExecutor「末」,\ncommand:「始」ls -R「末」,\nexecutionType:「始」background「末」\n<<<[END_TOOL_REQUEST]>>>\n\n敏感指令执行示例:\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」PowerShellExecutor「末」,\ncommand:「始」net user test /add「末」,\nexecutionType:「始」blocking「末」,\ntool_password:「始」123456「末」\n<<<[END_TOOL_REQUEST]>>>"
+        "description": "调用此工具执行 PowerShell 命令并返回输出。每次调用都是全新的一次性进程（无持久会话）；命令先经 AST 语法与安全检查，再以 UTF-8 字节级一致的方式执行。\n所有命令级结果都以 status=success 返回并写入正文：status=success|error|timeout|syntax|rejected、exit=退出码、time=耗时；只有请求本身不可用（缺 command、JSON 不可读、参数非法）才是插件错误。\n参数:\n- command (字符串, 必需): 要执行的 PowerShell 命令内容。多命令可用 command1, command2, …（或 commands 数组），在同一进程内顺序执行，变量可延续。\n- executionType (字符串, 可选): 'blocking'（默认）阻塞执行并返回全部输出；'background' 等价于 background:true，立即返回 taskId（不再打开可见窗口）。\n- background (布尔值, 可选): true 时 detached 后台运行、无超时，立即返回 taskId。\n- taskId (字符串, 可选): 后台任务 id，不传自动生成。\n- action (字符串, 可选): 'status' | 'read' | 'kill'，配合 taskId 管理后台任务；read 返回日志尾部 readBytes 字节。\n- readBytes (整数, 可选): action=read 时读取的尾部字节数，默认 8192。\n- timeout (数字, 可选): 超时秒数，默认 570，最大 600（宿主在 600 秒后会强制结束进程）；也可用 timeoutMs 毫秒。超时后整棵进程树被结束并返回已捕获的部分输出（status=timeout）。\n- cwd (字符串, 可选): 工作目录，默认用户主目录。\n- maxOutputBytes (整数, 可选): stdout/stderr 各自的保留上限，默认 262144；超出部分写入 spill 文件（正文 truncated=true spill=<路径>），结果保留首尾。\n- tool_password (字符串, 可选): 验证码。命中 AUTH_REQUIRED_COMMANDS 或动态执行形式（iex、& 调用、Start-Process、cmd/powershell 等）的命令必须提供，否则 status=rejected 且不会执行。命中 FORBIDDEN_COMMANDS 的命令永远拒绝。\n调用格式:\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」PowerShellExecutor「末」,\ncommand:「始」Get-ChildItem「末」,\nexecutionType:「始」blocking「末」\n<<<[END_TOOL_REQUEST]>>>\n\n多命令示例（同一进程，变量延续）:\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」PowerShellExecutor「末」,\ncommand1:「始」$x = Get-Date「末」,\ncommand2:「始」$x.AddDays(1)「末」\n<<<[END_TOOL_REQUEST]>>>\n\n后台执行示例（立即返回 taskId）:\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」PowerShellExecutor「末」,\ncommand:「始」Start-Sleep 600「末」,\nexecutionType:「始」background「末」,\ntaskId:「始」bg-job-1「末」\n<<<[END_TOOL_REQUEST]>>>\n\n查询 / 读取 / 结束后台任务:\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」PowerShellExecutor「末」,\naction:「始」read「末」,\ntaskId:「始」bg-job-1「末」,\nreadBytes:「始」8192「末」\n<<<[END_TOOL_REQUEST]>>>\n\n指定工作目录与超时:\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」PowerShellExecutor「末」,\ncommand:「始」git status「末」,\ncwd:「始」D:\\VCP「末」,\ntimeout:「始」120「末」\n<<<[END_TOOL_REQUEST]>>>\n\n敏感指令执行示例（授权码）:\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」PowerShellExecutor「末」,\ncommand:「始」net user test /add「末」,\nexecutionType:「始」blocking「末」,\ntool_password:「始」123456「末」\n<<<[END_TOOL_REQUEST]>>>"
       }
     ]
   }

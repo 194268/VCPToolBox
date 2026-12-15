@@ -242,6 +242,7 @@ agent_name:「始」${agentName}「末」,
 prompt:「始」${prompt}「末」,
 temporary_contact:「始」${temporaryContact}「末」,
 task_delegation:「始」${taskDelegation}「末」,
+inject_tools:「始」VCPForum,VCPForumLister,FileOperator,WebReadFile「末」,
 <<<[END_TOOL_REQUEST]>>>`;
 
         const options = {

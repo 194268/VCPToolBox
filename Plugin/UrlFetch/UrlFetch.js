@@ -37,28 +37,60 @@ const AD_SELECTORS = [
 
 // A more robust auto-scroll function to handle lazy-loading content
 async function autoScroll(page, mode = 'text') {
-    let lastHeight = await page.evaluate('document.body.scrollHeight');
-    // 根据模式设置滚动次数：截图模式3次，文字模式5次
-    const maxScrolls = mode === 'snapshot' ? 3 : 5;
+    // 获取最大可用滚动高度（兼容body和documentElement两种情况）
+    const getScrollHeight = () => {
+        return Math.max(
+            document.body.scrollHeight,
+            document.documentElement.scrollHeight,
+            document.body.offsetHeight,
+            document.documentElement.offsetHeight,
+            document.body.clientHeight,
+            document.documentElement.clientHeight
+        );
+    };
+
+    let lastHeight = await page.evaluate(getScrollHeight);
+    // 截图模式和文本模式都使用更多滚动次数
+    const maxScrolls = mode === 'snapshot' ? 15 : 12;
     let scrolls = 0;
 
     while (scrolls < maxScrolls) {
-        await page.evaluate('window.scrollTo(0, document.body.scrollHeight)');
-        // Wait for content to load
-        await new Promise(resolve => setTimeout(resolve, 1000));
+        // 分步滚动，而不是直接一次滚到底，很多懒加载内容会响应得更好
+        const currentHeight = await page.evaluate(getScrollHeight);
+        const scrollStep = 300;
+        for (let y = 0; y < currentHeight; y += scrollStep) {
+            await page.evaluate((pos) => window.scrollTo(0, pos), y);
+            await new Promise(resolve => setTimeout(resolve, 200));
+        }
+        // 最后滚到底部
+        await page.evaluate(() => window.scrollTo(0, 99999999));
+        
+        // 等待内容加载
+        await new Promise(resolve => setTimeout(resolve, mode === 'snapshot' ? 1500 : 1200));
 
-        let newHeight = await page.evaluate('document.body.scrollHeight');
+        const newHeight = await page.evaluate(getScrollHeight);
         if (newHeight === lastHeight) {
-            // If height hasn't changed, wait a little longer to be sure, then break.
-            await new Promise(resolve => setTimeout(resolve, 1000));
-            newHeight = await page.evaluate('document.body.scrollHeight');
-            if (newHeight === lastHeight) {
+            // 高度不再变化，额外做两次确认
+            await new Promise(resolve => setTimeout(resolve, 2500));
+            const confirmHeight1 = await page.evaluate(getScrollHeight);
+            await new Promise(resolve => setTimeout(resolve, 2500));
+            const confirmHeight2 = await page.evaluate(getScrollHeight);
+            if (confirmHeight1 === confirmHeight2) {
                 break;
             }
         }
         lastHeight = newHeight;
         scrolls++;
     }
+    
+    // 文本模式：如果不是截图，不需要滚回顶部，让所有懒加载内容保持展开状态
+    if (mode !== 'snapshot') {
+        return;
+    }
+    
+    // 截图模式滚动回到顶部，确保页面从头渲染
+    await page.evaluate('window.scrollTo(0, 0)');
+    await new Promise(resolve => setTimeout(resolve, 500));
 }
 
 // --- 本地文件读取 ---
@@ -119,13 +151,55 @@ function isImageUrl(url) {
     }
 }
 
+function findSystemChromePath() {
+    const paths = [];
+    
+    if (process.platform === 'win32') {
+        paths.push(
+            'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+            'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+            path.join(process.env.LOCALAPPDATA || '', 'Google\\Chrome\\Application\\chrome.exe'),
+            'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+            'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+            path.join(process.env.LOCALAPPDATA || '', 'Microsoft\\Edge\\Application\\msedge.exe')
+        );
+    } else if (process.platform === 'darwin') {
+        paths.push(
+            '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+            '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'
+        );
+    } else {
+        paths.push(
+            '/usr/bin/google-chrome',
+            '/usr/bin/google-chrome-stable',
+            '/usr/bin/chromium-browser',
+            '/usr/bin/chromium',
+            '/usr/bin/microsoft-edge'
+        );
+    }
+
+    for (const p of paths) {
+        try {
+            if (require('fs').existsSync(p)) {
+                return p;
+            }
+        } catch {}
+    }
+    return null;
+}
+
 async function fetchWithPuppeteer(url, mode = 'text', proxyPort = null) {
     let browser;
     try {
         const launchOptions = {
-            headless: true,
-            args: ['--no-sandbox', '--disable-setuid-sandbox']
+            headless: 'new',
+            args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-gpu', '--disable-software-rasterizer']
         };
+
+        const systemChromePath = findSystemChromePath();
+        if (systemChromePath) {
+            launchOptions.executablePath = systemChromePath;
+        }
 
         if (proxyPort) {
             launchOptions.args.push(`--proxy-server=http://127.0.0.1:${proxyPort}`);
@@ -134,8 +208,8 @@ async function fetchWithPuppeteer(url, mode = 'text', proxyPort = null) {
         browser = await puppeteer.launch(launchOptions);
         const page = await browser.newPage();
 
-        // We no longer need to set UserAgent manually, AnonymizeUAPlugin handles it.
-        await page.setViewport({ width: 1280, height: 800 });
+        // 更大的视口，适合完整渲染大量内容
+        await page.setViewport({ width: 1920, height: 1080 });
 
         // 设置 Cookies（支持三种格式）
         const urlObj = new URL(url);
@@ -234,7 +308,45 @@ async function fetchWithPuppeteer(url, mode = 'text', proxyPort = null) {
             };
         }
 
-        await page.goto(url, { waitUntil: 'networkidle2', timeout: 30000 });
+        // 终极优化：完全针对极端全JS渲染站点（SSR几乎无内容）
+        await page.goto(url, { 
+            waitUntil: 'networkidle0', 
+            timeout: 90000 
+        });
+        
+        // 第一轮：强制等待足够长时间让页面完全加载
+        await new Promise(resolve => setTimeout(resolve, 5000));
+        
+        // 核心策略：循环交替执行「智能分步滚动」+ 「等待内容增长」，持续触发JS渲染
+        for (let bigRound = 0; bigRound < 4; bigRound++) {
+            // 执行完整的分步滚动
+            await autoScroll(page, mode);
+            
+            // 关键：额外等待时间让刚刚滚动触发的懒加载内容完成渲染
+            await new Promise(resolve => setTimeout(resolve, 3000));
+            
+            // 检测：看看现在页面总文本长度是否已经足够长
+            const currentTextLength = await page.evaluate(() => {
+                return document.body.innerText ? document.body.innerText.length : 0;
+            });
+            
+            // 如果检测到文本超过1000字（说明主要内容已经全部出来了），提前退出
+            if (currentTextLength > 1000) {
+                break;
+            }
+        }
+        
+        // 终极保障：再次尝试用关键词匹配方式确认关键内容出现
+        try {
+            await page.waitForFunction(() => {
+                const text = document.body.innerText || '';
+                // 针对鸣潮wiki等中文游戏站点，检测是否有足够多的中文内容
+                const chineseCharCount = (text.match(/[\u4e00-\u9fa5]/g) || []).length;
+                return chineseCharCount > 200;
+            }, { timeout: 20000, polling: 1000 });
+        } catch (e) {
+            // 静默失败，不打印任何东西避免污染stdout
+        }
 
         if (mode === 'snapshot') {
             // Check for essential environment variables for saving image
@@ -242,8 +354,9 @@ async function fetchWithPuppeteer(url, mode = 'text', proxyPort = null) {
                 throw new Error("UrlFetch Plugin Snapshot Error: Required environment variables for saving image are not set (PROJECT_BASE_PATH, SERVER_PORT, IMAGESERVER_IMAGE_KEY, VarHttpUrl).");
             }
 
-            // Use the robust auto-scroll function
-            await autoScroll(page, mode);
+            // snapshot模式最后滚回顶部（大循环里的autoScroll已经帮我们触发完所有懒加载了）
+            await page.evaluate('window.scrollTo(0, 0)');
+            await new Promise(resolve => setTimeout(resolve, 800));
 
             // 网页快照模式
             const imageBuffer = await page.screenshot({ fullPage: true, type: 'png' });
@@ -289,8 +402,7 @@ async function fetchWithPuppeteer(url, mode = 'text', proxyPort = null) {
                 }
             };
         } else {
-            // 默认的文本提取模式
-            await autoScroll(page, mode); // Scroll page to load all lazy-loaded content
+            // 默认的文本提取模式：大循环里的autoScroll已经确保所有懒加载内容都展开了
 
             // === 特定站点提取增强 ===
             const isGithub = urlObj.hostname.includes('github.com');
@@ -435,20 +547,52 @@ async function fetchWithPuppeteer(url, mode = 'text', proxyPort = null) {
                 return markdownOutput.trim();
             }
 
-            // 如果链接提取失败或链接很少，则回退到使用Readability提取文章正文
-            const pageContent = await page.content();
-            const doc = new JSDOM(pageContent, { url });
-            const reader = new Readability(doc.window.document);
-            const article = reader.parse();
-
-            if (article && article.textContent) {
-                // Format the output with title and content
-                const result = `标题: ${article.title}\n\n${article.textContent.trim()}`;
-                return result;
-            } else {
-                // Fallback if Readability fails to extract content
-                return "成功获取网页，但无法提取主要内容或链接列表。";
+            // 鸣潮wiki等完全客户端渲染站点专属策略：直接优先获取浏览器原生完整文本
+            const pageTitle = await page.title();
+            
+            // 第一层（最高优先级）：直接从浏览器原生获取完整的 body.innerText，避免 Readability 自作聪明裁剪内容
+            const fullPageText = await page.evaluate(() => {
+                return document.body.innerText || '';
+            });
+            
+            if (fullPageText && fullPageText.trim().length > 500) {
+                return `标题: ${pageTitle}\n\n${fullPageText.trim()}`;
             }
+            
+            // 第二层备用：DOM 智能选择器提取
+            let extractedText = null;
+            extractedText = await page.evaluate((title) => {
+                const results = [];
+                const textElements = document.querySelectorAll('p, h1, h2, h3, h4, h5, h6, li, div[class*="content"], div[class*="article"], div[class*="post"]');
+                textElements.forEach(el => {
+                    const text = el.textContent && el.textContent.trim();
+                    if (text && text.length > 20) {
+                        results.push(text);
+                    }
+                });
+                if (results.length > 0) {
+                    return `标题: ${title}\n\n${results.join('\n\n')}`;
+                }
+                return null;
+            }, pageTitle);
+            
+            // 第三层才用 Readability（最后兜底）
+            if (!extractedText || extractedText.length < 300) {
+                try {
+                    const pageContent = await page.content();
+                    const doc = new JSDOM(pageContent, { url });
+                    const reader = new Readability(doc.window.document);
+                    const article = reader.parse();
+                    if (article && article.textContent && article.textContent.trim().length > 100) {
+                        extractedText = `标题: ${article.title || pageTitle}\n\n${article.textContent.trim()}`;
+                    }
+                } catch (e) {
+                    // Readability 失败时完全静默
+                }
+            }
+            
+            // 最终兜底
+            return extractedText || `标题: ${pageTitle}\n\n成功获取网页。`;
         }
     } finally {
         if (browser) {

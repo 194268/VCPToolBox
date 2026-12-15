@@ -122,6 +122,7 @@ async function fetchWithRetry(
   { retries = 3, delay = 1000, debugMode = false, onRetry = null, connectionTimeout = 120000 } = {},
 ) {
   const { default: fetch } = await import('node-fetch');
+  let lastError = null;
   for (let i = 0; i < retries; i++) {
     // 为每次尝试创建独立的中止控制器，用于超时保护
     const attemptController = new AbortController();
@@ -158,6 +159,7 @@ async function fetchWithRetry(
       cleanup();
 
       if (response.status === 500 || response.status === 503 || response.status === 429) {
+        lastError = new Error(`HTTP ${response.status}: ${response.statusText}`);
         const currentDelay = delay * (i + 1);
         if (debugMode) {
           console.warn(
@@ -173,6 +175,7 @@ async function fetchWithRetry(
       return response;
     } catch (error) {
       cleanup();
+      lastError = error;
 
       // 区分超时中止和外部中止
       if (error.name === 'AbortError') {
@@ -210,7 +213,7 @@ async function fetchWithRetry(
       await new Promise(resolve => setTimeout(resolve, delay * (i + 1)));
     }
   }
-  throw new Error('Fetch failed after all retries.');
+  throw new Error(`Fetch failed after all retries (${retries} attempts). URL: ${url}. Last error: ${lastError?.message || 'unknown'}`);
 }
 // 辅助函数：根据新上下文刷新对话历史中的RAG区块
 async function _refreshRagBlocksIfNeeded(messages, newContext, pluginManager, debugMode = false) {

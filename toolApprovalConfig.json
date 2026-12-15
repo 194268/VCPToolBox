@@ -3,7 +3,6 @@
   "timeoutMinutes": 5,
   "approveAll": false,
   "approvalList": [
-    "SciCalculator",
-    "PowerShellExecutor"
+    "SciCalculator"
   ]
 }
